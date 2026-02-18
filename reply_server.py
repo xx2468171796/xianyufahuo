@@ -1253,6 +1253,143 @@ async def send_message_api(request: SendMessageRequest):
         )
 
 
+# ------------------------- 手动发货接口 -------------------------
+
+class ManualDeliverRequest(BaseModel):
+    order_id: str
+    cookie_id: str
+    message: str = ""  # 可选自定义消息，为空则自动生成
+
+
+@app.post("/manual-deliver")
+async def manual_deliver(request: ManualDeliverRequest, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """手动发货：直接调用CDK API + 发消息 + 确认发货（不依赖_auto_delivery）"""
+    import aiohttp as _aiohttp
+
+    try:
+        from db_manager import db_manager
+        from XianyuAutoAsync import XianyuLive
+
+        order_id = request.order_id
+        cookie_id = request.cookie_id
+
+        # 1. 获取订单详情
+        order = db_manager.get_order_by_id(order_id)
+        if not order:
+            return {"success": False, "message": f"订单不存在: {order_id}"}
+
+        # 2. 获取 XianyuLive 实例
+        live_instance = XianyuLive.get_instance(cookie_id)
+        if not live_instance:
+            return {"success": False, "message": f"账号实例不存在或未连接: {cookie_id}"}
+
+        if not live_instance.ws or live_instance.ws.closed:
+            return {"success": False, "message": f"账号WebSocket未连接: {cookie_id}"}
+
+        item_id = order.get('item_id', '')
+        buyer_id = order.get('buyer_id', '')
+        spec_value = order.get('spec_value', '')
+        spec_name = order.get('spec_name', '')
+
+        # 3. 从spec_value提取金额数字
+        import re as _re
+        amount_match = _re.search(r'[\d.]+', spec_value) if spec_value else None
+        amount = float(amount_match.group()) if amount_match else float(order.get('amount', '0') or '0')
+        if amount <= 0:
+            amount = 1
+
+        # 4. 直接调用 Next.js CDK生成API
+        cdk_code = None
+        cdk_message = ""
+        try:
+            timeout = _aiohttp.ClientTimeout(total=15)
+            async with _aiohttp.ClientSession(timeout=timeout) as session:
+                payload = {
+                    "amount": amount,
+                    "xianyu_order_id": order_id,
+                    "secret": "xx123654",
+                    "spec_value": spec_value or ""
+                }
+                logger.info(f"手动发货 - 调用CDK API: {payload}")
+                async with session.post(
+                    "http://localhost:3000/api/xianyu/generate-cdk",
+                    json=payload,
+                    headers={"Content-Type": "application/json"}
+                ) as resp:
+                    result = await resp.json()
+                    logger.info(f"手动发货 - CDK API响应: {result}")
+                    if result.get("success") and result.get("code"):
+                        cdk_code = result["code"]
+                        cdk_message = result.get("message", cdk_code)
+                    else:
+                        return {"success": False, "message": f"CDK生成失败: {result.get('message', '未知错误')}"}
+        except Exception as api_e:
+            logger.error(f"手动发货 - CDK API调用异常: {api_e}")
+            return {"success": False, "message": f"CDK API调用失败: {str(api_e)}"}
+
+        # 5. 发送消息给买家
+        # 尝试从订单获取金币数量
+        coins_str = order.get('coins', '') or ''
+        coins_info = f" / {coins_str}金币" if coins_str else ""
+        delivery_text = f"您的充值兑换码: {cdk_code}\n面额: {amount}元{coins_info}\n请到网站CDK兑换页面使用\n有效期30天，仅限使用1次\n⚠️一经发货，不退不换\n有售后问题可联系客服，也可在闲鱼联系\n在线时间: 早上9点-晚上10点"
+        message_to_send = request.message if request.message else delivery_text
+        try:
+            await live_instance.send_msg(
+                live_instance.ws,
+                item_id,
+                buyer_id,
+                message_to_send
+            )
+            logger.info(f"手动发货 - 消息已发送: {cookie_id} -> {buyer_id}, CDK: {cdk_code}")
+        except Exception as send_e:
+            logger.error(f"手动发货 - 消息发送失败: {send_e}")
+            return {
+                "success": True,
+                "message": f"CDK已生成({cdk_code})但消息发送失败: {str(send_e)}",
+                "delivery_content": cdk_code,
+                "confirmed": False
+            }
+
+        # 6. 确认发货（闲鱼平台API）
+        # 需要用新的 aiohttp session 替换旧的（旧 session 在不同 task 上下文创建，timeout 不可用）
+        confirmed = False
+        confirm_msg = ""
+        try:
+            old_session = live_instance.session
+            fresh_session = _aiohttp.ClientSession()
+            live_instance.session = fresh_session
+            try:
+                confirm_result = await live_instance.auto_confirm(order_id, item_id)
+                if confirm_result and not confirm_result.get('error'):
+                    confirmed = True
+                    confirm_msg = "平台确认发货成功"
+                    db_manager.update_order_status(order_id, 'delivered')
+                    logger.info(f"手动发货 - 确认成功: 订单 {order_id}")
+                else:
+                    confirm_msg = f"平台确认失败: {confirm_result.get('error', '未知')}"
+                    logger.warning(f"手动发货 - 确认失败: {confirm_msg}")
+            finally:
+                await fresh_session.close()
+                live_instance.session = old_session
+        except Exception as confirm_e:
+            confirm_msg = f"确认异常: {str(confirm_e)}"
+            logger.error(f"手动发货 - 确认异常: {confirm_e}")
+
+        return {
+            "success": True,
+            "message": f"CDK: {cdk_code} | {confirm_msg}",
+            "delivery_content": cdk_code,
+            "confirmed": confirmed,
+            "order_id": order_id
+        }
+
+    except Exception as e:
+        logger.error(f"手动发货异常: {str(e)}")
+        import traceback
+        logger.error(traceback.format_exc())
+        return {"success": False, "message": f"手动发货失败: {str(e)}"}
+
+
 @app.post("/xianyu/reply", response_model=ResponseModel)
 async def xianyu_reply(req: RequestModel):
     msg_template = match_reply(req.cookie_id, req.send_message)

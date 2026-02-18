@@ -4874,7 +4874,7 @@ class XianyuLive:
                     result = json.loads(response_text)
                     # 如果返回的是对象，尝试提取常见的内容字段
                     if isinstance(result, dict):
-                        content = result.get('data') or result.get('content') or result.get('card') or str(result)
+                        content = result.get('message') or result.get('data') or result.get('content') or result.get('card') or result.get('code') or str(result)
                     else:
                         content = str(result)
                 except:
